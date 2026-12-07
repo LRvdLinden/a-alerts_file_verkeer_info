@@ -11,6 +11,7 @@ import { parseActueelBeeld, gepland, inGebied, inStrook, strookWeg } from "./ndw
 import { haalPlan } from "./plan.js";
 import { leesSites, leesSnelhedenStream, bepaalFiles, SITES_URL, SPEED_URL } from "./files.js";
 import { VILD_VERSIE } from "./vild.js";
+import { leesTrajecten, leesReistijden, bepaalReistijden, RT_SITES_URL, RT_URL } from "./reistijden.js";
 import { flitsersUitOverpass } from "./flitsers.js";
 
 // Region: north, south, east, west (default: Apeldoorn with the A1, A50, the villages and Teuge).
@@ -30,7 +31,8 @@ const NL = { noord: 53.7, zuid: 50.7, oost: 7.3, west: 3.3 };
 const UA = { "user-agent": "A-Alerts verkeer (+https://a-alerts.nl)" };
 
 const staat = { landelijk: [], items: [], gepland: [], plan: new Map(), planEtag: null, planAt: 0, planFout: null, flitsers: [], ndwTijd: null, opgehaald: null, fout: null, etag: null, json: null, flitsersAt: 0, ndwEtag: null,
-  sites: new Map(), sitesAt: 0, snelEtag: null, files: [], fileStart: new Map(), filesFout: null, duur: {} };
+  sites: new Map(), sitesAt: 0, snelEtag: null, files: [], fileStart: new Map(), filesFout: null, duur: {},
+  trajecten: [], trajectenAt: 0, rtEtag: null, reistijden: [], reistijdenFout: null };
 const straatCache = new Map();
 
 /** Street and town of a spot from the PDOK Locatieserver (open data of the government), cached. */
@@ -59,9 +61,9 @@ function publiceer() {
   const officieel = staat.items.filter((i) => i.soort === "file");
   const dichtbij = (f) => officieel.some((i) => i.weg === f.weg && Math.hypot((i.lat - f.lat) * 111, (i.lon - f.lon) * 68) < 6);
   const items = [...staat.items, ...staat.files.filter((f) => !ndwFile.has(`${f.weg}|${f.richting}`) && !dichtbij(f))];
-  const body = { bijgewerkt: staat.ndwTijd, opgehaald: staat.opgehaald, gebied: { noord, zuid, oost, west }, items, gepland: staat.gepland, flitsers: staat.flitsers };
+  const body = { bijgewerkt: staat.ndwTijd, opgehaald: staat.opgehaald, gebied: { noord, zuid, oost, west }, items, gepland: staat.gepland, flitsers: staat.flitsers, reistijden: staat.reistijden };
   const json = JSON.stringify(body);
-  const etag = `"${crypto.createHash("sha1").update(JSON.stringify([items, staat.gepland, staat.flitsers])).digest("base64url").slice(0, 16)}"`;
+  const etag = `"${crypto.createHash("sha1").update(JSON.stringify([items, staat.gepland, staat.flitsers, staat.reistijden.map((r) => [r.id, r.minuten, r.vertraging_min])])).digest("base64url").slice(0, 16)}"`;
   staat.json = json; staat.etag = etag;
   // The national list: the region items (with "regio": true) plus everything else in the Netherlands from the NDW.
   let landelijk = null;
@@ -78,6 +80,7 @@ function publiceer() {
 function meld(extra = {}) {
   parentPort?.postMessage({ gezond: { items: staat.items.length, landelijk: staat.landelijk.length, gepland: staat.gepland.length, planning: staat.plan.size, flitsers: staat.flitsers.length,
     opgehaald: staat.opgehaald, fout: staat.fout, planFout: staat.planFout, meetpunten: staat.sites.size, files: staat.files.length, filesFout: staat.filesFout,
+    trajecten: staat.trajecten.length, reistijden: staat.reistijden.map((r) => `${r.id} ${r.minuten} min (+${r.vertraging_min})`), reistijdenFout: staat.reistijdenFout,
     duur: staat.duur, rss: Math.round(process.memoryUsage().rss / 1e6), vild: VILD_VERSIE }, laatsteOk, ...extra });
 }
 
@@ -111,7 +114,7 @@ setInterval(() => {
 }, 30_000).unref();
 setInterval(() => { const m = process.memoryUsage(); console.log(`[geheugen] rss ${Math.round(m.rss / 1e6)} MB, heap ${Math.round(m.heapUsed / 1e6)} MB`); }, 30 * 60_000).unref();
 
-// Jams: the site table once a day (10 MB, streamed), the measured speeds every minute (about 1 MB).
+// Jams: the v3 site table once a day (2 MB, 160 MB as text, streamed), the measured speeds every minute (about 1 MB).
 async function filesRonde() {
   try {
     if (!staat.sites.size || Date.now() - staat.sitesAt > 24 * 3600_000) {
@@ -132,11 +135,35 @@ async function filesRonde() {
   } catch (e) { staat.filesFout = String(e.message || e); console.error("[files]", staat.filesFout); }
 }
 
+// Travel times on the A1 and A50: the stretches once a day (120 MB as text, streamed), the measured times every minute.
+async function reistijdenRonde() {
+  try {
+    if (!staat.trajecten.length || Date.now() - staat.trajectenAt > 24 * 3600_000) {
+      const r = await fetch(RT_SITES_URL, { headers: UA, signal: AbortSignal.timeout(180_000) });
+      if (!r.ok) throw new Error(`trajecten HTTP ${r.status}`);
+      const t = await leesTrajecten(Readable.fromWeb(r.body), GEBIED);
+      if (t.length) { staat.trajecten = t; staat.trajectenAt = Date.now(); }
+    }
+    if (!staat.trajecten.length) return;
+    const res = await fetch(RT_URL, { headers: { ...UA, ...(staat.rtEtag ? { "if-none-match": staat.rtEtag } : {}) }, signal: AbortSignal.timeout(30_000) });
+    if (res.status === 304) return;
+    if (!res.ok) throw new Error(`reistijden HTTP ${res.status}`);
+    const ids = new Set(staat.trajecten.flatMap((t) => t.stukken.map((s) => s.id)));
+    const tijden = await leesReistijden(Readable.fromWeb(res.body), ids);
+    staat.reistijden = bepaalReistijden(staat.trajecten, tijden);
+    staat.rtEtag = res.headers.get("etag");
+    staat.reistijdenFout = null;
+  } catch (e) { staat.reistijdenFout = String(e.message || e); console.error("[reistijden]", staat.reistijdenFout); }
+}
+
 async function rondeInner() {
   let planNieuw = false;
   const t0 = Date.now();
   await filesRonde();
   staat.duur.files = Date.now() - t0;
+  const t1 = Date.now();
+  await reistijdenRonde();
+  staat.duur.reistijden = Date.now() - t1;
   // Speed cameras: twice a day is plenty (they rarely change).
   // In the background: a slow Overpass server never holds up the traffic.
   if (Date.now() - staat.flitsersAt > 12 * 3600_000) {

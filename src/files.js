@@ -1,60 +1,78 @@
 // Traffic jams from the NDW loop detectors (open data), the way traffic sites compute them themselves:
-// the measurement sites on the main carriageways in the region (measurement_current), and every minute the measured
-// speeds (trafficspeed). A run of sites in a row on the same road and direction where traffic goes slower than
+// the measurement sites on the main carriageways in the region and every minute the measured speeds, both from the
+// DATEX II v3 publications of the NDW (the v2.3 files measurement_current and trafficspeed stop on 9 February 2027). A run of sites in a row on the same road and direction where traffic goes slower than
 // 50 km/h is a jam, with its length, its delay compared to free flow and the stretch from the VILD table.
+import fs from "node:fs";
 import zlib from "node:zlib";
 import { beschrijf, trajectTekst } from "./vild.js";
 import { inGebied, inStrook, strookWeg } from "./ndw.js";
 
-export const SITES_URL = "https://opendata.ndw.nu/measurement_current.xml.gz";
-export const SPEED_URL = "https://opendata.ndw.nu/trafficspeed.xml.gz";
+export const SITES_URL = "https://opendata.ndw.nu/snelheden_en_intensiteiten_configuratie_meetlocaties.xml.gz";
+export const SPEED_URL = "https://opendata.ndw.nu/snelheden_en_intensiteiten_meetgegevens.xml.gz";
+
+// ALERT-C location and direction per loop site (data/meetpunten.json, from tools/maak_meetpunten.mjs): the v3 site
+// table has only coordinates. A site that is not in it borrows them from the nearest known site on the same road and side.
+const MP = JSON.parse(fs.readFileSync(new URL("../data/meetpunten.json", import.meta.url), "utf8")).meetpunten;
+const sleutel = (id) => /^RWS01_MONIBAS_(\d{3})\d(hr[lr])(\d{4})/.exec(id);
 
 const DREMPEL = 50; // km/h: slower is a jam
 const STIL = 25; // km/h: slower is standing traffic
 const VRIJ = { A: 100, N: 80 }; // km/h free flow, for the delay
 
 /**
- * The measurement sites of the region from the site table (gzip stream, about 10 MB, read in pieces):
+ * The measurement sites of the region from the v3 site table (gzip stream, about 2 MB; 160 MB as text, read in pieces):
  * only Rijkswaterstaat loops on main carriageways, with road and direction from the VILD table and the km from the id.
  */
 export async function leesSites(gzStream, gebied) {
   const sites = new Map();
+  const zonder = [];
   const dec = new TextDecoder();
   let buf = "";
   const verwerk = (rec) => {
-    const id = /^<measurementSiteRecord id="([^"]+)"/.exec(rec)?.[1];
+    const id = /^<roa:measurementSite id="([^"]+)"/.exec(rec)?.[1];
     // RWS01_MONIBAS_0011hrl1368ra: road 001, main carriageway left/right (hrl/hrr), km 136.8
-    const m = id && /^RWS01_MONIBAS_\d{4}(hr[lr])(\d{4})/.exec(id);
+    const m = id && sleutel(id);
     if (!m) return;
-    if (!/<carriageway>mainCarriageway</.test(rec)) return;
-    const pos = /<locationForDisplay><latitude>([^<]+)<\/latitude><longitude>([^<]+)</.exec(rec);
+    if (!/<loc:carriageway>mainCarriageway</.test(rec)) return;
+    const pos = /<loc:latitude>([^<]+)<\/loc:latitude><loc:longitude>([^<]+)</.exec(rec);
     if (!pos) return;
     const lat = Number(pos[1]), lon = Number(pos[2]);
     const binnen = inGebied([lat, lon], gebied);
     if (!binnen && !inStrook([lat, lon], gebied)) return;
-    const loc = Number(/<alertCMethod4PrimaryPointLocation><alertCLocation><specificLocation>(\d+)/.exec(rec)?.[1]);
-    const richting = /<alertCDirectionCoded>(\w+)</.exec(rec)?.[1];
-    const b = loc ? beschrijf({ primary: loc, richting }) : null;
-    if (!b?.weg || !/^[AN]\d/.test(b.weg)) return;
-    if (!binnen && !strookWeg(b.weg, gebied)) return; // outside the region only the A1 and A50
-    sites.set(id, { id, lat, lon, loc, richting, weg: b.weg, naar: b.richting, vanaf: b.vanaf, km: Number(m[2]) / 10 });
+    const s = { id, lat, lon, km: Number(m[3]) / 10, sleutel: m[1] + m[2], binnen };
+    if (MP[id]) zonder.push(Object.assign(s, { loc: MP[id][0], richting: MP[id][1] ? "positive" : "negative" }));
+    else zonder.push(s);
   };
   for await (const stuk of gzStream.pipe(zlib.createGunzip())) {
     buf += dec.decode(stuk, { stream: true });
     let e;
-    while ((e = buf.indexOf("</measurementSiteRecord>")) !== -1) {
-      const s = buf.lastIndexOf("<measurementSiteRecord ", e);
+    while ((e = buf.indexOf("</roa:measurementSite>")) !== -1) {
+      const s = buf.lastIndexOf("<roa:measurementSite id=", e);
       if (s !== -1) verwerk(buf.slice(s, e));
-      buf = buf.slice(e + 24);
+      buf = buf.slice(e + 22);
     }
     if (buf.length > 4_000_000) buf = buf.slice(-1_000_000);
+  }
+  // Sites without a known location: the nearest known site on the same road and side (within 3 km) lends its own.
+  const bekend = zonder.filter((s) => s.loc);
+  for (const s of zonder) {
+    if (!s.loc) {
+      let best = null, d = 3;
+      for (const b of bekend) if (b.sleutel === s.sleutel && Math.abs(b.km - s.km) < d) { best = b; d = Math.abs(b.km - s.km); }
+      if (!best) continue;
+      s.loc = best.loc; s.richting = best.richting;
+    }
+    const b = beschrijf({ primary: s.loc, richting: s.richting });
+    if (!b?.weg || !/^[AN]\d/.test(b.weg)) continue;
+    if (!s.binnen && !strookWeg(b.weg, gebied)) continue; // outside the region only the A1 and A50
+    sites.set(s.id, { id: s.id, lat: s.lat, lon: s.lon, loc: s.loc, richting: s.richting, weg: b.weg, naar: b.richting, vanaf: b.vanaf, km: s.km });
   }
   return sites;
 }
 
 /**
- * Speed per site (flow-weighted average over the lanes) from the trafficspeed publication (gzip, ~1 MB; 50 MB as
- * text), read in pieces so memory stays low; only our sites.
+ * Speed per site (flow-weighted average over the lanes) from the v3 measured data (gzip, ~1 MB; 70 MB as text),
+ * read in pieces so memory stays low; only our sites.
  */
 export async function leesSnelhedenStream(gzStream, sites) {
   const uit = new Map(), dec = new TextDecoder();
@@ -62,10 +80,10 @@ export async function leesSnelhedenStream(gzStream, sites) {
   for await (const stuk of gzStream.pipe(zlib.createGunzip())) {
     buf += dec.decode(stuk, { stream: true });
     let e;
-    while ((e = buf.indexOf("</siteMeasurements>")) !== -1) {
-      const s = buf.lastIndexOf("<siteMeasurements", e);
+    while ((e = buf.indexOf("</roa:siteMeasurements>")) !== -1) {
+      const s = buf.lastIndexOf("<roa:siteMeasurements>", e);
       if (s !== -1) snelheidVan(buf.slice(s, e), sites, uit);
-      buf = buf.slice(e + 19);
+      buf = buf.slice(e + 23);
     }
     if (buf.length > 2_000_000) buf = buf.slice(-500_000);
   }
@@ -74,16 +92,16 @@ export async function leesSnelhedenStream(gzStream, sites) {
 
 export function leesSnelheden(xml, sites) {
   const uit = new Map();
-  for (const deel of xml.split("<siteMeasurements").slice(1)) snelheidVan(deel, sites, uit);
+  for (const deel of xml.split(/<(?:roa:)?siteMeasurements>/).slice(1)) snelheidVan(deel, sites, uit);
   return uit;
 }
 
 function snelheidVan(deel, sites, uit) {
   {
-    const id = /measurementSiteReference id="([^"]+)"/.exec(deel)?.[1];
+    const id = /measurementSiteReference[^>]*\bid="([^"]+)"/.exec(deel)?.[1];
     if (!id || !sites.has(id)) return;
     let som = 0, gewicht = 0, flow = null;
-    for (const m of deel.matchAll(/<vehicleFlowRate>(-?\d+)<|<speed>(-?[\d.]+)</g)) {
+    for (const m of deel.matchAll(/<(?:com:)?vehicleFlowRate>(-?\d+)<|<(?:com:)?speed>(-?[\d.]+)</g)) {
       if (m[1] != null) flow = Number(m[1]);
       else {
         const v = Number(m[2]);

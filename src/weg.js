@@ -208,8 +208,11 @@ function maakMatrix(lanes, posities) {
 
 // ---------- DRIP ----------
 const ontsnap = (s) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
-/** True when a PNG holds one flat colour (an empty panel). Decodes the rows (PNG filters), no image library. */
-export function pngLeeg(buf) {
+/**
+ * True when a PNG is (almost) one flat colour: an empty panel, or one with only a stray dot (some panels send that).
+ * At most 40 pixels may differ from the first one. Decodes the rows (PNG filters), no image library.
+ */
+export function pngLeeg(buf, maxAnders = 40) {
   try {
     if (buf.readUInt32BE(12) !== 0x49484452) return false;
     const w = buf.readUInt32BE(16), h = buf.readUInt32BE(20), diepte = buf[24], kleur = buf[25];
@@ -218,7 +221,7 @@ export function pngLeeg(buf) {
     const delen = []; let p = 8;
     while (p + 8 <= buf.length) { const len = buf.readUInt32BE(p), type = buf.toString("latin1", p + 4, p + 8); if (type === "IDAT") delen.push(buf.subarray(p + 8, p + 8 + len)); p += 12 + len; }
     const data = zlib.inflateSync(Buffer.concat(delen));
-    let vorige = Buffer.alloc(lengte), eerste = null;
+    let vorige = Buffer.alloc(lengte), eerste = null, anders = 0;
     for (let y = 0; y < h; y++) {
       const f = data[y * (lengte + 1)], rij = Buffer.from(data.subarray(y * (lengte + 1) + 1, (y + 1) * (lengte + 1)));
       for (let i = 0; i < lengte; i++) {
@@ -229,7 +232,9 @@ export function pngLeeg(buf) {
         rij[i] = v & 255;
       }
       if (!eerste) eerste = Buffer.from(rij.subarray(0, bpp));
-      for (let i = 0; i < lengte; i++) if (rij[i] !== eerste[i % bpp]) return false;
+      for (let i = 0; i < lengte; i += bpp) {
+        for (let k = 0; k < bpp; k++) if (rij[i + k] !== eerste[k]) { if (++anders > maxAnders) return false; break; }
+      }
       vorige = rij;
     }
     return true;

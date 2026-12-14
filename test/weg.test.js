@@ -58,12 +58,13 @@ test("DRIP: text lines, empty panels left out", () => {
     return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ih), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
   };
   assert.equal(pngLeeg(png(8, 4, () => 0)), true);
-  assert.equal(pngLeeg(png(8, 4, (x, y) => (x === 3 && y === 2 ? 255 : 0))), false);
+  assert.equal(pngLeeg(png(8, 4, (x, y) => (x === 3 && y === 2 ? 255 : 0))), true); // one stray dot: still empty
+  assert.equal(pngLeeg(png(64, 8, (x, y) => (x % 2 && y > 2 ? 255 : 0))), false);
   const ctl = (id) => `<vms:vmsController id="NDW02_${id}" version="6"><vms:description><com:values><com:value lang="nl">A1-Re-85,0</com:value></com:values></vms:description><loc:pointByCoordinates><loc:bearing>80</loc:bearing><loc:pointCoordinates><loc:latitude>52.2</loc:latitude><loc:longitude>5.95</loc:longitude></loc:pointCoordinates></loc:pointByCoordinates></vms:vmsController>`;
   const st = (id, regels, img) => `<vms:vmsControllerStatus><vms:vmsControllerReference targetClass="vms:VmsController" id="NDW02_${id}" version="6"/><vms:workingStatus>working</vms:workingStatus>` +
     regels.map((r) => `<vms:textLine><vms:textLine><vms:textLine>${r}</vms:textLine></vms:textLine></vms:textLine>`).join("") + (img ? `<vms:imageData>${img.toString("base64")}</vms:imageData>` : "") + `</vms:vmsControllerStatus>`;
   const xml = ctl("aaaaaaaa-1") + ctl("bbbbbbbb-2") + ctl("cccccccc-3") +
-    st("aaaaaaaa-1", ["ONGEVAL", "", "FILE 3 KM"]) + st("bbbbbbbb-2", [""], png(8, 4, () => 0)) + st("cccccccc-3", [], png(8, 4, (x) => x * 30));
+    st("aaaaaaaa-1", ["ONGEVAL", "", "FILE 3 KM"]) + st("bbbbbbbb-2", [""], png(8, 4, () => 0)) + st("cccccccc-3", [], png(64, 8, (x) => (x * 4) % 256));
   const d = parseDrip(xml);
   assert.deepEqual(d.map((x) => x.id), ["aaaaaaaa-1", "cccccccc-3"]);
   assert.deepEqual(d[0].regels, ["ONGEVAL", "FILE 3 KM"]);

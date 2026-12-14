@@ -17,6 +17,8 @@ const UA = { "user-agent": "A-Alerts verkeer (+https://a-alerts.nl)" };
 const STIL_MS = 5 * 60_000;
 
 const staat = { json: null, etag: null, opgehaald: null, landelijk: null };
+// Motorway picture (GET /weg) and the DRIP images (GET /drip/<id>.png), from the worker thread.
+const weg = { json: null, etag: null, gz: null, beelden: new Map() };
 let gezond = {}, laatsteOk = Date.now(), laatsteTeken = Date.now(), starts = 0, werker = null, laatsteHerstart = null;
 
 function start(reden) {
@@ -28,6 +30,8 @@ function start(reden) {
   w.on("message", (m) => {
     laatsteTeken = Date.now();
     if (m.lijst) Object.assign(staat, m.lijst);
+    if (m.weg) { weg.json = m.weg.json; weg.etag = m.weg.etag; weg.gz = null; }
+    if (m.beelden) weg.beelden = new Map(m.beelden.map(([id, hash, png]) => [id, { hash, png: Buffer.from(png) }]));
     if (m.gezond) { gezond = m.gezond; if (m.laatsteOk > laatsteOk) laatsteOk = m.laatsteOk; }
   });
   w.on("error", (e) => console.error("[werker] fout:", e.message || e));
@@ -72,6 +76,8 @@ async function adsb(req, res, url) {
   }
 }
 
+const magErin = (req) => { const t = (req.headers.authorization || "").replace(/^Bearer\s+/i, ""); return !!TOKEN && t.length === TOKEN.length && crypto.timingSafeEqual(Buffer.from(t), Buffer.from(TOKEN)); };
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://x");
   if (url.pathname === "/" || url.pathname === "/health") {
@@ -81,6 +87,28 @@ const server = http.createServer((req, res) => {
     return res.end(JSON.stringify({ ok: !gezond.fout && vers, sinds: Math.round(process.uptime()), ...gezond, herstarts: starts - 1, laatsteHerstart }));
   }
   if (url.pathname === "/adsb") return adsb(req, res, url);
+  // Motorway picture of all of the Netherlands (posts, matrix signs, DRIP panels, jams per carriageway); api.a-alerts.nl
+  // fetches it once a minute and answers /v1/verkeer/weg per area. Token only.
+  if (url.pathname === "/weg") {
+    if (!magErin(req)) { res.writeHead(401, { "content-type": "application/json" }); return res.end('{"fout":"geen toegang"}'); }
+    if (!weg.json) { res.writeHead(503, { "retry-after": "30" }); return res.end(); }
+    if (req.headers["if-none-match"] === weg.etag) { res.writeHead(304, { etag: weg.etag }); return res.end(); }
+    if (/\bgzip\b/.test(req.headers["accept-encoding"] || "")) {
+      weg.gz ||= zlib.gzipSync(weg.json);
+      res.writeHead(200, { "content-type": "application/json", "content-encoding": "gzip", vary: "accept-encoding", etag: weg.etag, "cache-control": "no-store" });
+      return res.end(weg.gz);
+    }
+    res.writeHead(200, { "content-type": "application/json", etag: weg.etag, "cache-control": "no-store" });
+    return res.end(weg.json);
+  }
+  const drip = /^\/drip\/([\w-]{8,64})\.png$/.exec(url.pathname);
+  if (drip) {
+    if (!magErin(req)) { res.writeHead(401); return res.end(); }
+    const b = weg.beelden.get(drip[1]);
+    if (!b) { res.writeHead(404); return res.end(); }
+    res.writeHead(200, { "content-type": "image/png", etag: `"${b.hash}"`, "cache-control": "no-store" });
+    return res.end(b.png);
+  }
   if (url.pathname === "/verkeer") {
     const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
     if (!TOKEN || token.length !== TOKEN.length || !crypto.timingSafeEqual(Buffer.from(token), Buffer.from(TOKEN))) {

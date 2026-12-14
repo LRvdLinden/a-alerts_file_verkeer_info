@@ -13,6 +13,7 @@ import { leesSites, leesSnelhedenStream, bepaalFiles, SITES_URL, SPEED_URL } fro
 import { VILD_VERSIE } from "./vild.js";
 import { leesTrajecten, leesReistijden, bepaalReistijden, RT_SITES_URL, RT_URL } from "./reistijden.js";
 import { flitsersUitOverpass } from "./flitsers.js";
+import { MSI_URL, MSI_POS_URL, DRIP_URL, leesMsiPosities, parseMsi, parseDrip, wegFiles, bouwWeg } from "./weg.js";
 
 // Region: north, south, east, west (default: Apeldoorn with the A1, A50, the villages and Teuge).
 const [noord, zuid, oost, west] = (process.env.GEBIED || "52.30,52.05,6.10,5.70").split(",").map(Number);
@@ -32,7 +33,9 @@ const UA = { "user-agent": "A-Alerts verkeer (+https://a-alerts.nl)" };
 
 const staat = { landelijk: [], items: [], gepland: [], plan: new Map(), planEtag: null, planAt: 0, planFout: null, flitsers: [], ndwTijd: null, opgehaald: null, fout: null, etag: null, json: null, flitsersAt: 0, ndwEtag: null,
   sites: new Map(), sitesAt: 0, snelEtag: null, files: [], fileStart: new Map(), filesFout: null, duur: {},
-  trajecten: [], trajectenAt: 0, rtEtag: null, reistijden: [], reistijdenFout: null };
+  trajecten: [], trajectenAt: 0, rtEtag: null, reistijden: [], reistijdenFout: null,
+  // Motorway picture (weg.js): all loop sites of the Netherlands, matrix signs, DRIP panels, jams per carriageway.
+  sitesNL: new Map(), wegFiles: [], msiPos: new Map(), msiPosAt: 0, msiEtag: null, matrix: [], dripEtag: null, drips: [], wegEtag: null, wegFout: null, msiTijd: null };
 const straatCache = new Map();
 
 /** Street and town of a spot from the PDOK Locatieserver (open data of the government), cached. */
@@ -80,7 +83,7 @@ function publiceer() {
 function meld(extra = {}) {
   parentPort?.postMessage({ gezond: { items: staat.items.length, landelijk: staat.landelijk.length, gepland: staat.gepland.length, planning: staat.plan.size, flitsers: staat.flitsers.length,
     opgehaald: staat.opgehaald, fout: staat.fout, planFout: staat.planFout, meetpunten: staat.sites.size, files: staat.files.length, filesFout: staat.filesFout,
-    trajecten: staat.trajecten.length, reistijden: staat.reistijden.map((r) => `${r.id} ${r.minuten} min (+${r.vertraging_min})`), reistijdenFout: staat.reistijdenFout,
+    trajecten: staat.trajecten.length, weg: staat.wegTelling || null, wegFout: staat.wegFout, meetpuntenNL: staat.sitesNL.size, msiPosities: staat.msiPos.size, reistijden: staat.reistijden.map((r) => `${r.id} ${r.minuten} min (+${r.vertraging_min})`), reistijdenFout: staat.reistijdenFout,
     duur: staat.duur, rss: Math.round(process.memoryUsage().rss / 1e6), vild: VILD_VERSIE }, laatsteOk, ...extra });
 }
 
@@ -120,13 +123,17 @@ async function filesRonde() {
     if (!staat.sites.size || Date.now() - staat.sitesAt > 24 * 3600_000) {
       const r = await fetch(SITES_URL, { headers: UA, signal: AbortSignal.timeout(120_000) });
       if (!r.ok) throw new Error(`meetpunten HTTP ${r.status}`);
-      const sites = await leesSites(Readable.fromWeb(r.body), GEBIED);
+      const nl = new Map();
+      const sites = await leesSites(Readable.fromWeb(r.body), GEBIED, nl);
       if (sites.size) { staat.sites = sites; staat.sitesAt = Date.now(); }
+      if (nl.size) staat.sitesNL = nl;
     }
     const res = await fetch(SPEED_URL, { headers: { ...UA, ...(staat.snelEtag ? { "if-none-match": staat.snelEtag } : {}) }, signal: AbortSignal.timeout(30_000) });
     if (res.status === 304) return;
     if (!res.ok) throw new Error(`snelheden HTTP ${res.status}`);
-    const snel = await leesSnelhedenStream(Readable.fromWeb(res.body), staat.sites);
+    // All sites of the Netherlands (a superset of the region): the region jams below, the jams per carriageway for /weg.
+    const snel = await leesSnelhedenStream(Readable.fromWeb(res.body), staat.sitesNL.size ? staat.sitesNL : staat.sites);
+    try { staat.wegFiles = wegFiles(staat.sitesNL, snel); } catch (e) { console.error("[weg files]", e.message || e); }
     const files = bepaalFiles(staat.sites, snel, Date.now(), staat.fileStart);
     staat.fileStart = new Map(files.map((f) => [f.id, f.start]));
     staat.files = files;
@@ -156,6 +163,41 @@ async function reistijdenRonde() {
   } catch (e) { staat.reistijdenFout = String(e.message || e); console.error("[reistijden]", staat.reistijdenFout); }
 }
 
+// Motorway picture: lane sign positions once a day (1 MB zip), the matrix signs (1 MB) and DRIP panels (0.5 MB) every
+// minute when changed. Sent to the main thread as one JSON (GET /weg) plus the DRIP images (GET /drip/<id>.png).
+async function wegRonde() {
+  try {
+    if (!staat.msiPos.size || Date.now() - staat.msiPosAt > 24 * 3600_000) {
+      try {
+        const r = await fetch(MSI_POS_URL, { headers: UA, signal: AbortSignal.timeout(60_000) });
+        if (!r.ok) throw new Error(`MSI-posities HTTP ${r.status}`);
+        const pos = leesMsiPosities(Buffer.from(await r.arrayBuffer()));
+        if (pos.size) { staat.msiPos = pos; staat.msiEtag = null; }
+        staat.msiPosAt = Date.now();
+      } catch (e) { staat.msiPosAt = Date.now() - 23 * 3600_000; throw e; } // again in an hour
+    }
+    const haal = async (url, etag) => {
+      const r = await fetch(url, { headers: { ...UA, ...(etag ? { "if-none-match": etag } : {}) }, signal: AbortSignal.timeout(30_000) });
+      if (r.status === 304) return null;
+      if (!r.ok) throw new Error(`${url.split("/").pop()} HTTP ${r.status}`);
+      return { xml: zlib.gunzipSync(Buffer.from(await r.arrayBuffer())).toString("utf8"), etag: r.headers.get("etag") };
+    };
+    const msi = await haal(MSI_URL, staat.msiEtag);
+    if (msi) { staat.matrix = parseMsi(msi.xml, staat.msiPos); staat.msiEtag = msi.etag; staat.msiTijd = new Date().toISOString(); }
+    let nieuweBeelden = false;
+    const drip = await haal(DRIP_URL, staat.dripEtag);
+    if (drip) { staat.drips = parseDrip(drip.xml); staat.dripEtag = drip.etag; nieuweBeelden = true; }
+    const { data, beelden } = bouwWeg({ matrix: staat.matrix, drips: staat.drips, files: staat.wegFiles, bijgewerkt: staat.msiTijd || new Date().toISOString() });
+    const inhoud = JSON.stringify([data.matrix, data.tekstborden, data.file]);
+    const etag = `"${crypto.createHash("sha1").update(inhoud).digest("base64url").slice(0, 16)}"`;
+    staat.wegFout = null;
+    staat.wegTelling = { matrix: data.matrix.length, tekstborden: data.tekstborden.length, wegFile: data.file.length, palen: data.palen.length };
+    if (etag === staat.wegEtag && !nieuweBeelden) return;
+    staat.wegEtag = etag;
+    parentPort?.postMessage({ weg: { json: JSON.stringify(data), etag }, ...(nieuweBeelden ? { beelden: [...beelden].map(([id, b]) => [id, b.hash, b.png]) } : {}) });
+  } catch (e) { staat.wegFout = String(e.message || e); console.error("[weg]", staat.wegFout); }
+}
+
 async function rondeInner() {
   let planNieuw = false;
   const t0 = Date.now();
@@ -164,6 +206,9 @@ async function rondeInner() {
   const t1 = Date.now();
   await reistijdenRonde();
   staat.duur.reistijden = Date.now() - t1;
+  const t2 = Date.now();
+  await wegRonde();
+  staat.duur.weg = Date.now() - t2;
   // Speed cameras: twice a day is plenty (they rarely change).
   // In the background: a slow Overpass server never holds up the traffic.
   if (Date.now() - staat.flitsersAt > 12 * 3600_000) {

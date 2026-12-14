@@ -6,6 +6,7 @@ import fs from "node:fs";
 import zlib from "node:zlib";
 import { beschrijf, trajectTekst } from "./vild.js";
 import { inGebied, inStrook, strookWeg } from "./ndw.js";
+import { siteSleutel } from "./weg.js";
 
 export const SITES_URL = "https://opendata.ndw.nu/snelheden_en_intensiteiten_configuratie_meetlocaties.xml.gz";
 export const SPEED_URL = "https://opendata.ndw.nu/snelheden_en_intensiteiten_meetgegevens.xml.gz";
@@ -23,7 +24,7 @@ const VRIJ = { A: 100, N: 80 }; // km/h free flow, for the delay
  * The measurement sites of the region from the v3 site table (gzip stream, about 2 MB; 160 MB as text, read in pieces):
  * only Rijkswaterstaat loops on main carriageways, with road and direction from the VILD table and the km from the id.
  */
-export async function leesSites(gzStream, gebied) {
+export async function leesSites(gzStream, gebied, alle = null) {
   const sites = new Map();
   const zonder = [];
   const dec = new TextDecoder();
@@ -37,6 +38,8 @@ export async function leesSites(gzStream, gebied) {
     const pos = /<loc:latitude>([^<]+)<\/loc:latitude><loc:longitude>([^<]+)</.exec(rec);
     if (!pos) return;
     const lat = Number(pos[1]), lon = Number(pos[2]);
+    // All of the Netherlands (for the motorway picture, weg.js): road, side and km from the id itself.
+    if (alle) { const k = siteSleutel(id); if (k) alle.set(id, Object.assign(k, { lat, lon })); }
     const binnen = inGebied([lat, lon], gebied);
     if (!binnen && !inStrook([lat, lon], gebied)) return;
     const s = { id, lat, lon, km: Number(m[3]) / 10, sleutel: m[1] + m[2], binnen };

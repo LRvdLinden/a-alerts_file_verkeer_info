@@ -30,6 +30,8 @@ Geen gegevens van ANWB, Flitsmeister of andere apps.
 |---|---|
 | `GET /health` | Openbaar: aantal items, laatste ophaaltijd, fout |
 | `GET /verkeer` | Met `Authorization: Bearer <VERKEER_TOKEN>`: de lijst van de regio (ETag, 304 als niets veranderd is) |
+| `GET /weg` | Zelfde token: het snelwegbeeld van heel Nederland (hectometerpalen, matrixborden, tekstborden, file per rijbaan), zie hieronder. ETag/304 en gzip |
+| `GET /drip/<id>.png` | Zelfde token: het beeld van een tekstbord (DRIP), zoals het NDW het levert |
 | `GET /verkeer?landelijk=1` | Zelfde token: heel Nederland uit het actuele beeld van de NDW; elk item heeft `regio: true/false`. Planning, files uit meetlussen en flitsers blijven regionaal. Uit met `LANDELIJK=0` |
 
 ## Koyeb (gratis), eenmalig
@@ -71,3 +73,22 @@ Elke minuut de gemeten reistijd per wegvak van Rijkswaterstaat (`reistijden_meet
 
 ## Toezicht (sinds 14-11-2026)
 `src/server.js` beantwoordt alleen HTTP en houdt toezicht; het ophalen en verwerken van de NDW-bestanden draait in een eigen thread (`src/werk.js`). Geeft die thread 5 minuten geen teken van leven, crasht hij of raakt zijn geheugen vol, dan wordt hij gestopt en opnieuw gestart. Het proces zelf stopt nooit meer, dus `/health` blijft antwoorden. `/health` toont `herstarts` en `laatsteHerstart` (wanneer en waarom).
+
+
+## Snelwegbeeld (`/weg`, sinds 14-12-2026, A-Alerts 2.1.0)
+
+Voor de kaart bij een melding op of naast een snelweg: wat er op de matrixborden en tekstborden staat, waar file staat
+per rijbaan en de hectometerpalen eromheen. Heel Nederland in één antwoord; api.a-alerts.nl haalt het elke minuut op
+(cron `verkeer`) en geeft per gebied alleen het stukje (`GET /v1/verkeer/weg?lat=&lon=&r=` of `?bbox=`, met token).
+
+| Veld | Bron en werking |
+|---|---|
+| `matrix` | `Matrixsignaalinformatie.xml.gz` (NDW, elke minuut als hij veranderd is): per rijstrook weg, rijbaan, rijstrook, km en beeld. Eén bord per portaal (zelfde weg en rijbaan, km binnen 40 m), alleen als er iets op staat. Beeld per rijstrook: `snelheid` (`waarde`, `rood` = rode ring), `kruis`, `pijl` (`links`/`rechts`), `einde`, `open`, `leeg`. Positie en rijrichting uit `ndw_msi_shapefiles_latest.zip` (1× per dag, positie en koers van elk bord, gelezen zonder GIS-bibliotheek); zonder positie uit de hectometerpalen. `zijde` Re/Li uit de rijbaan (R/L); bij een parallel- of verbindingsbaan (letter, ook in `rijbaan`) de zijde van de dichtstbijzijnde paal met dezelfde rijrichting |
+| `tekstborden` | `dynamische_route_informatie_paneel.xml.gz` (DATEX II v3, ~720 panelen): positie, koers (`richting`), `regels` en, als het paneel iets toont, het beeld (`afbeelding` = korte hash; het PNG via `/drip/<id>.png`). Lege (egale) beelden en lege panelen vallen weg. Let op: de meeste panelen sturen alleen een beeld, geen tekstregels. Weg, zijde en km van de dichtstbijzijnde paal (binnen 120 m, rijrichting moet kloppen) |
+| `file` | Uit de snelheden per meetlus die de dienst al leest (alle meetpunten op de hoofdrijbanen van Nederland, weg/zijde/km uit het id: `…0011hrr0855ra` = A1 Re km 85,5). Alleen A-wegen. Twee of meer meetpunten achter elkaar onder 50 km/u; per meetpunt `stilstaand` (< 25 km/u) of `langzaam` (< 50 km/u); aaneengesloten stukken van hetzelfde niveau worden één lijn langs de hectometerpalen van die zijde, in de rijrichting, met gemiddelde `snelheid` en `lengte` (km) |
+| `palen` | `data/hectopunten.json`: alle hectometerpalen van de rijkswegen per zijde (NWB Wegen van Rijkswaterstaat via PDOK, gemaakt met `node tools/maak_hectopunten.mjs`). Alleen palen op x,0 en x,5 km, beide zijden, en alleen rond iets actiefs: 1,5 km om een matrixbord, 1 km om een tekstbord met tekst, de file plus 0,5 km. `richting` = rijrichting van die zijde (Re naar oplopende hectometers, Li naar aflopende) |
+
+Controle met echte data (14-12-2026): rijrichting van de borden volgens de shapefile en volgens de palen kwam overeen bij
+799 van de 803 portalen; bij alle 814 paalparen ligt Re rechts van zijn rijrichting en rijdt Li de andere kant op.
+`/health` toont `weg` (aantallen), `wegFout`, `meetpuntenNL` en `msiPosities`. Geheugen: de ronde kost zo'n 2 s en
+het proces blijft rond 250–300 MB.

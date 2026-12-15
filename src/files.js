@@ -24,9 +24,12 @@ const VRIJ = { A: 100, N: 80 }; // km/h free flow, for the delay
  * The measurement sites of the region from the v3 site table (gzip stream, about 2 MB; 160 MB as text, read in pieces):
  * only Rijkswaterstaat loops on main carriageways, with road and direction from the VILD table and the km from the id.
  */
-export async function leesSites(gzStream, gebied, alle = null) {
+export async function leesSites(gzStream, gebied, alle = null, landelijk = null) {
   const sites = new Map();
   const zonder = [];
+  // landelijk (a Map): the same sites for all of the Netherlands, for the jams of the whole country. Its own list, so the
+  // region (above) borrows locations exactly as before.
+  const zonderNL = [];
   const dec = new TextDecoder();
   let buf = "";
   const verwerk = (rec) => {
@@ -40,6 +43,11 @@ export async function leesSites(gzStream, gebied, alle = null) {
     const lat = Number(pos[1]), lon = Number(pos[2]);
     // All of the Netherlands (for the motorway picture, weg.js): road, side and km from the id itself.
     if (alle) { const k = siteSleutel(id); if (k) alle.set(id, Object.assign(k, { lat, lon })); }
+    if (landelijk) {
+      const n = { id: Buffer.from(id).toString(), lat, lon, km: Number(m[3]) / 10, sleutel: m[1] + m[2], binnen: true };
+      if (MP[id]) Object.assign(n, { loc: MP[id][0], richting: MP[id][1] ? "positive" : "negative" });
+      zonderNL.push(n);
+    }
     const binnen = inGebied([lat, lon], gebied);
     if (!binnen && !inStrook([lat, lon], gebied)) return;
     const s = { id, lat, lon, km: Number(m[3]) / 10, sleutel: m[1] + m[2], binnen };
@@ -56,6 +64,13 @@ export async function leesSites(gzStream, gebied, alle = null) {
     }
     if (buf.length > 4_000_000) buf = buf.slice(-1_000_000);
   }
+  vulSites(zonder, sites, gebied);
+  if (landelijk) vulSites(zonderNL, landelijk, null);
+  return sites;
+}
+
+/** Road, direction and km per site; a site without a known location borrows one (see leesSites). gebied null = all. */
+function vulSites(zonder, sites, gebied) {
   // Sites without a known location: the nearest known site on the same road and side (within 3 km) lends its own.
   const bekend = zonder.filter((s) => s.loc);
   for (const s of zonder) {
@@ -67,10 +82,9 @@ export async function leesSites(gzStream, gebied, alle = null) {
     }
     const b = beschrijf({ primary: s.loc, richting: s.richting });
     if (!b?.weg || !/^[AN]\d/.test(b.weg)) continue;
-    if (!s.binnen && !strookWeg(b.weg, gebied)) continue; // outside the region only the A1 and A50
+    if (gebied && !s.binnen && !strookWeg(b.weg, gebied)) continue; // outside the region only the A1 and A50
     sites.set(s.id, { id: s.id, lat: s.lat, lon: s.lon, loc: s.loc, richting: s.richting, weg: b.weg, naar: b.richting, vanaf: b.vanaf, km: s.km });
   }
-  return sites;
 }
 
 /**
@@ -117,7 +131,7 @@ function snelheidVan(deel, sites, uit) {
 }
 
 /** Jams: runs of slow sites per road and direction (one missing site in between is allowed). */
-export function bepaalFiles(sites, snel, now = Date.now(), eerder = new Map()) {
+export function bepaalFiles(sites, snel, now = Date.now(), eerder = new Map(), { doorgaand = true } = {}) {
   const groepen = new Map();
   for (const s of sites.values()) {
     const k = `${s.weg}|${s.richting}`;
@@ -130,7 +144,8 @@ export function bepaalFiles(sites, snel, now = Date.now(), eerder = new Map()) {
     lijst.sort((a, b) => a.km - b.km);
     // The whole road through the region: "richting" from the farthest downstream site, "vanaf" from the farthest upstream.
     const op = lijst[0].richting === "positive";
-    const eind = { naar: (op ? lijst[lijst.length - 1] : lijst[0]).naar, vanaf: (op ? lijst[0] : lijst[lijst.length - 1]).vanaf };
+    // For the national list (doorgaand false) every jam is named after its own spot: a whole road would name its far end.
+    const eind = doorgaand ? { naar: (op ? lijst[lijst.length - 1] : lijst[0]).naar, vanaf: (op ? lijst[0] : lijst[lijst.length - 1]).vanaf } : {};
     let run = [], gat = 0;
     const sluit = () => {
       if (run.length >= 2) files.push(maakFile(run, snel, now, eerder, eind));

@@ -32,7 +32,9 @@ Geen gegevens van ANWB, Flitsmeister of andere apps.
 | `GET /verkeer` | Met `Authorization: Bearer <VERKEER_TOKEN>`: de lijst van de regio (ETag, 304 als niets veranderd is) |
 | `GET /weg` | Zelfde token: het snelwegbeeld van heel Nederland (hectometerpalen, matrixborden, tekstborden, file per rijbaan), zie hieronder. ETag/304 en gzip |
 | `GET /drip/<id>.png` | Zelfde token: het beeld van een tekstbord (DRIP), zoals het NDW het levert |
-| `GET /verkeer?landelijk=1` | Zelfde token: heel Nederland uit het actuele beeld van de NDW; elk item heeft `regio: true/false`. Planning, files uit meetlussen en flitsers blijven regionaal. Uit met `LANDELIJK=0` |
+| `GET /verkeer?landelijk=1` | Zelfde token: heel Nederland uit het actuele beeld van de NDW plus de files uit meetlussen in heel Nederland; elk item heeft `regio: true/false`. `gepland`, `flitsers` en `reistijden` in dit antwoord blijven die van de regio. Uit met `LANDELIJK=0` |
+| `GET /verkeer/nl` | Zelfde token: `gepland` (werk en afsluitingen die in de komende 7 dagen beginnen) en `flitsers` van heel Nederland, elk met `regio`. ETag/304 en gzip; verandert hooguit eens per 10 minuten |
+| `GET /reistijden?nl=1` · `?lat=&lon=&km=` (km 1–150) · `?bbox=west,zuid,oost,noord` | Zelfde token: reistijden op aanvraag per gebied (alle snelwegen; per weg en rijbaan, gesplitst waar wegvakken ontbreken), velden als `reistijden` in `/verkeer`. Afgerond per ~1 km en een minuut bewaard |
 
 ## Koyeb (gratis), eenmalig
 
@@ -92,3 +94,12 @@ Controle met echte data (14-12-2026): rijrichting van de borden volgens de shape
 799 van de 803 portalen; bij alle 814 paalparen ligt Re rechts van zijn rijrichting en rijdt Li de andere kant op.
 `/health` toont `weg` (aantallen), `wegFout`, `meetpuntenNL` en `msiPosities`. Geheugen: de ronde kost zo'n 2 s en
 het proces blijft rond 250–300 MB.
+
+## Heel Nederland (landelijke toestellen, sinds 15-12-2026)
+Alles wat de regio heeft, is ook voor heel Nederland beschikbaar; de uitvoer van de regio blijft precies gelijk (getest
+naast de oude versie). De planningsfeed wordt in één leesbeurt voor de regio (volledig) en voor heel Nederland (alleen
+details en het geplande item per situatie, ~17 MB) gelezen. Files uit meetlussen: alle meetpunten met VILD-locatie
+(~6.800), elk genoemd naar de eigen plek. Reistijden: alle ~5.500 wegvakken van de snelwegen elke minuut uit hetzelfde
+bestand; het optellen per gebied gebeurt pas op aanvraag. Flitsers: een aparte Overpass-vraag voor heel Nederland
+(~2.300) twee keer per dag; de flitsers overleven een herstart van de werkthread. Meting lokaal: piek 343 MB (was
+336 MB), CPU ~+15%; de planningsronde duurt ~6 s in plaats van ~3 s. `/health` toont de aantallen onder `nl`.

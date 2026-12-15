@@ -27,21 +27,28 @@ function lusBij(k, km) {
 }
 
 /** The stretches of road of the A1 and A50 in the region from the travel time site table (gzip stream, 120 MB as text). */
-export async function leesTrajecten(gzStream, gebied) {
+export async function leesTrajecten(gzStream, gebied, landelijk = null) {
   const stukken = new Map(); // "001hrr|78.8" -> stretch (one per km: the variant ending in "ra0")
+  // landelijk (a Map): the stretches of every motorway in the Netherlands, same key, for travel times per area on request.
   const dec = new TextDecoder();
   let buf = "";
   const verwerk = (rec) => {
     const id = /^<roa:measurementSite id="([^"]+)"/.exec(rec)?.[1];
     const m = id && /^RWS01_MONIBAS_(\d{3})\d(hr[lr])(\d{4})(r[a-z]\d)$/.exec(id);
-    if (!m || !WEGEN.includes(m[1])) return;
+    if (!m || !(WEGEN.includes(m[1]) || landelijk)) return;
     if (!/<loc:carriageway>mainCarriageway</.test(rec)) return;
     const v = (rec.match(/<loc:posList>([^<]+)</g) || []).flatMap((x) => x.slice(13, -1).trim().split(/\s+/).map(Number));
     const punten = [];
     for (let i = 0; i + 1 < v.length; i += 2) punten.push([v[i], v[i + 1]]);
-    if (!punten.length || !punten.some((p) => inGebied(p, gebied))) return;
+    if (!punten.length) return;
     const lengte = [...rec.matchAll(/<loc:lengthAffected>([^<]+)</g)].reduce((s, x) => s + Number(x[1]), 0);
     const k = m[1] + m[2], km = Number(m[3]) / 10, sleutel = `${k}|${km}`;
+    if (landelijk) {
+      const oud = landelijk.get(sleutel);
+      // Fresh strings: a slice of the read buffer would keep megabytes alive per stretch.
+      if (!oud || (m[4] === "ra0" && oud.variant !== "ra0")) landelijk.set(Buffer.from(sleutel).toString(), { id: Buffer.from(id).toString(), k: Buffer.from(k).toString(), km, lengte, variant: m[4] === "ra0" ? "ra0" : "", van: punten[0], tot: punten[punten.length - 1] });
+    }
+    if (!WEGEN.includes(m[1]) || !punten.some((p) => inGebied(p, gebied))) return;
     const oud = stukken.get(sleutel);
     if (oud && !(m[4] === "ra0" && oud.variant !== "ra0")) return;
     stukken.set(sleutel, { id, k, km, lengte, variant: m[4], van: punten[0], tot: punten[punten.length - 1] });
@@ -62,22 +69,57 @@ export async function leesTrajecten(gzStream, gebied) {
   const trajecten = [];
   for (const [k, lijst] of groepen) {
     lijst.sort((a, b) => a.km - b.km);
-    const midden = lusBij(k, lijst[Math.floor(lijst.length / 2)].km);
-    if (!midden) continue;
-    const op = midden.richting === "positive"; // positive runs with the hectometre posts
-    const rij = op ? lijst : [...lijst].reverse();
-    const begin = lusBij(k, rij[0].km), eind = lusBij(k, rij[rij.length - 1].km);
-    // Road and direction from the last stretch: "richting Deventer" names where the road goes after the region.
-    const b = beschrijf({ primary: (eind || midden).loc, richting: midden.richting });
-    if (!b?.weg) continue;
-    const naam = (l) => (l ? puntNaam(l.loc) : null);
-    trajecten.push({
-      id: `${b.weg}-${k.slice(3)}`, weg: b.weg, richting: b.richting || null, van: naam(begin), tot: naam(eind),
-      vrij: VRIJ[b.weg[0]] || 80, stukken: rij.map((s) => ({ id: s.id, lengte: s.lengte })),
-      lijn: [rij[0].van, ...rij.map((s) => s.tot)].map(([lat, lon]) => [lon, lat]),
-    });
+    const t = maakTraject(k, lijst, (b) => `${b.weg}-${k.slice(3)}`);
+    if (t) trajecten.push(t);
   }
   return trajecten;
+}
+
+/** One road and side (k = "001hrr") from its stretches sorted by km: in driving direction, with road, direction and exits. */
+function maakTraject(k, lijst, idVan) {
+  const midden = lusBij(k, lijst[Math.floor(lijst.length / 2)].km);
+  if (!midden) return null;
+  const op = midden.richting === "positive"; // positive runs with the hectometre posts
+  const rij = op ? lijst : [...lijst].reverse();
+  const begin = lusBij(k, rij[0].km), eind = lusBij(k, rij[rij.length - 1].km);
+  // Road and direction from the last stretch: "richting Deventer" names where the road goes after the region.
+  const b = beschrijf({ primary: (eind || midden).loc, richting: midden.richting });
+  if (!b?.weg) return null;
+  const naam = (l) => (l ? puntNaam(l.loc) : null);
+  return {
+    id: idVan(b, rij), weg: b.weg, richting: b.richting || null, van: naam(begin), tot: naam(eind),
+    vrij: VRIJ[b.weg[0]] || 80, stukken: rij.map((s) => ({ id: s.id, lengte: s.lengte })),
+    lijn: [rij[0].van, ...rij.map((s) => s.tot)].map(([lat, lon]) => [lon, lat]),
+  };
+}
+
+/**
+ * Travel times per area on request (for devices with nationwide access): the stretches of every motorway with a point in
+ * the area (binnen([lat, lon]) → bool; null = the whole country), per road and side, split where stretches are missing
+ * (stretches that do not touch), each piece summed like the region. Same fields as the region's list.
+ */
+const afstandKm = ([la1, lo1], [la2, lo2]) => Math.hypot((la1 - la2) * 110.57, (lo1 - lo2) * 111.32 * Math.cos((la1 * Math.PI) / 180));
+
+export function reistijdenGebied(landelijk, tijden, binnen = null, nu = new Date().toISOString()) {
+  const groepen = new Map();
+  for (const s of landelijk.values()) {
+    if (binnen && !binnen(s.van) && !binnen(s.tot)) continue;
+    (groepen.get(s.k) || groepen.set(s.k, []).get(s.k)).push(s);
+  }
+  const trajecten = [];
+  for (const [k, lijst] of groepen) {
+    lijst.sort((a, b) => a.km - b.km);
+    let stuk = [];
+    const sluit = () => {
+      if (stuk.length) { const t = maakTraject(k, stuk, (b, rij) => `${b.weg}-${k.slice(3)}-${Math.round(rij[0].km)}`); if (t) trajecten.push(t); }
+      stuk = [];
+    };
+    // Consecutive stretches touch (an end of one within 1.5 km of an end of the next); otherwise a stretch is missing.
+    const raakt = (a, b) => Math.min(...[a.van, a.tot].flatMap((p) => [b.van, b.tot].map((q) => afstandKm(p, q)))) <= 1.5;
+    for (const s of lijst) { if (stuk.length && !raakt(stuk[stuk.length - 1], s)) sluit(); stuk.push(s); }
+    sluit();
+  }
+  return bepaalReistijden(trajecten, tijden, nu);
 }
 
 /** Travel time in seconds per stretch from the measured data (gzip, ~2 MB; 55 MB as text), only the stretches asked for. */

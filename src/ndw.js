@@ -270,7 +270,8 @@ function itemVan(sit, gebied, now, { gepland = false, plan = null } = {}) {
   const lijn = lijnen.filter((l) => l.length > 1).sort((a, b) => b.length - a.length)[0] || null;
   const punt = lijn ? lijn[Math.floor(lijn.length / 2)] : punten[0];
   const d = details(sit, beste.r);
-  const p = plan ? details(plan) : null;
+  // A planning entry of the national list is kept compact (only its details, see planCompact); the region keeps the situation.
+  const p = plan ? plan.det ?? details(plan) : null;
   const lengte = num(eerste(x, "queueLength"));
   if (alleenStrook && !strookWeg(d.weg || p?.weg || null, gebied)) return null;
   return {
@@ -327,15 +328,43 @@ export function inRegio(sitXml, gebied) {
   return false;
 }
 
+/** One planning-feed situation as a "Gepland" item when it starts in the coming days (not yet running), else null. */
+export function geplandItem(sit, gebied, now = Date.now(), dagen = 7, plan = sit) {
+  const starts = sit.records.map((r) => Date.parse(eerste(r.x, "overallStartTime") || "") || Infinity);
+  const start = Math.min(...starts);
+  if (!(start > now + 60_000 && start < now + dagen * 86_400_000)) return null;
+  const i = itemVan(sit, gebied, now, { gepland: true, plan });
+  return i && (i.soort === "afsluiting" || i.soort === "werk") ? i : null;
+}
+
 /** Works and events in the planning feed that start in the coming days (not yet running): "Gepland". */
 export function gepland(plan, gebied, now = Date.now(), dagen = 7) {
   const uit = [];
   for (const sit of plan.values()) {
-    const starts = sit.records.map((r) => Date.parse(eerste(r.x, "overallStartTime") || "") || Infinity);
-    const start = Math.min(...starts);
-    if (!(start > now + 60_000 && start < now + dagen * 86_400_000)) continue;
-    const i = itemVan(sit, gebied, now, { gepland: true, plan: sit });
-    if (i && (i.soort === "afsluiting" || i.soort === "werk")) uit.push(i);
+    const i = geplandItem(sit, gebied, now, dagen);
+    if (i) uit.push(i);
   }
   return uit.sort((a, b) => Date.parse(a.start) - Date.parse(b.start)).slice(0, 40);
+}
+
+/**
+ * A planning-feed situation of the whole country, kept small (the feed is ~150 MB of XML; the situations themselves
+ * would not fit the free instance): its details for the national current picture, and its "Gepland" item for the
+ * coming 8 days (the publication cuts that to 7 days from the moment of publishing). regio = it lies in the region.
+ */
+export function planCompact(sit, nl, now = Date.now(), regio = false) {
+  // Through JSON: fresh strings, so no piece of the feed's XML stays referenced (V8 keeps the whole parent string alive
+  // for a slice of it, which made the national planning cost ~400 MB instead of a few).
+  const det = details(sit);
+  return JSON.parse(JSON.stringify({ det, item: geplandItem(sit, nl, now, 8, { det }), regio }));
+}
+
+/** The national "Gepland" list from compact entries: starting between now and 7 days, soonest first. */
+export function geplandLandelijk(compact, now = Date.now(), dagen = 7) {
+  const uit = [];
+  for (const c of compact.values()) {
+    const t = Date.parse(c.item?.start || "");
+    if (t > now + 60_000 && t < now + dagen * 86_400_000) uit.push(c.item);
+  }
+  return uit.sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
 }
